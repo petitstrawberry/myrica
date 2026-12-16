@@ -610,8 +610,13 @@ fn run_engine_polling(
             }
         }
         if tick_due {
+            // Pace from the tick's start: WebCore's timers, cross-thread
+            // dispatches and rendering updates only advance inside tick, so
+            // charging its duration as well would stretch every period by the
+            // engine's own work (a 10 ms tick would poll at 37 Hz, not 60).
+            let tick_started = Instant::now();
             dirty |= backend.tick();
-            next_poll_at = Instant::now() + poll_interval;
+            next_poll_at = (tick_started + poll_interval).max(Instant::now());
         }
         if snapshot_due {
             let snapshot = backend.snapshot();
