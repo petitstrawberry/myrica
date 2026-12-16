@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 mod frame;
 mod frame_lease;
@@ -328,6 +329,19 @@ pub trait BrowserBackend {
     ///
     /// Returns `true` when externally visible state changed.
     fn tick(&mut self) -> bool;
+
+    /// Run asynchronous engine work that is due now (timers, cross-thread
+    /// callbacks, network deliveries) without beginning a frame, so that work
+    /// is not paced by the frame clock. `false` means the engine cannot
+    /// separate the two and the caller must `tick` instead.
+    fn pump(&mut self) -> bool {
+        false
+    }
+
+    /// Time until the engine's next timer is due, when it can tell.
+    fn next_timer(&mut self) -> Option<Duration> {
+        None
+    }
 
     /// Build a retained SGFX frame for the current web view.
     fn render(&mut self, width: u32, height: u32, scale: f32) -> BrowserFrame;

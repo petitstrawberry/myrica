@@ -348,6 +348,15 @@ unsafe extern "C" {
     pub fn scarlet_webview_focus(view: *mut ScarletWebView, focused: u32) -> c_int;
     pub fn scarlet_webview_tick(view: *mut ScarletWebView) -> c_int;
     pub fn scarlet_webview_needs_paint(view: *mut ScarletWebView, out: *mut u32) -> c_int;
+    #[cfg(feature = "run-loop-wake")]
+    pub fn scarlet_webview_set_wake_callback(
+        callback: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+        context: *mut std::ffi::c_void,
+    ) -> c_int;
+    #[cfg(feature = "run-loop-wake")]
+    pub fn scarlet_webview_pump(view: *mut ScarletWebView) -> c_int;
+    #[cfg(feature = "run-loop-wake")]
+    pub fn scarlet_webview_next_timer(view: *mut ScarletWebView, out_micros: *mut u64) -> c_int;
     pub fn scarlet_webview_pixels(view: *mut ScarletWebView, out_pixels: *mut Pixels) -> c_int;
     pub fn scarlet_webview_gpu_frame_state(view: *mut ScarletWebView, out: *mut u32) -> c_int;
     pub fn scarlet_webview_gpu_frame_capacity(view: *mut ScarletWebView, out: *mut u32) -> c_int;

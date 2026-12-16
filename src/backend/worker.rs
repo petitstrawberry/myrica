@@ -19,6 +19,8 @@ const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
 const ENGINE_POLL_INTERVAL: Duration = FRAME_INTERVAL;
 // Fence collection has no JS/layout work and must not consume a frame deadline.
 const GPU_COMPLETION_POLL_INTERVAL: Duration = Duration::from_millis(1);
+// A due timer the engine did not run (suspended, throttled) must not spin.
+const MIN_PUMP_INTERVAL: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrowserViewport {
@@ -494,13 +496,14 @@ fn run_engine_polling(
     let mut next_frame_at = Instant::now();
     let mut next_poll_at = Instant::now();
     let mut next_completion_at = Instant::now();
+    let mut next_pump_at: Option<Instant> = None;
     let mut pending_frame = None;
     let mut waiting_for_lease = false;
     let mut last_snapshot = None;
     let mut rendered_viewport = None;
     let mut published_frame = None;
     loop {
-        let (commands, returned_frames, viewport, tick_due) = {
+        let (commands, returned_frames, viewport, tick_due, frame_tick_due) = {
             let mut mailbox = shared.mailbox.lock().unwrap();
             loop {
                 if mailbox.shutdown {
@@ -510,6 +513,7 @@ fn run_engine_polling(
                     || !mailbox.commands.is_empty()
                     || mailbox.engine_woken
                     || Instant::now() >= next_poll_at
+                    || next_pump_at.is_some_and(|at| Instant::now() >= at)
                     || (pending_frame.is_some() && Instant::now() >= next_completion_at)
                     || (dirty
                         && pending_frame.is_none()
@@ -518,7 +522,7 @@ fn run_engine_polling(
                 {
                     break;
                 }
-                let mut deadline = next_poll_at;
+                let mut deadline = next_pump_at.map_or(next_poll_at, |at| at.min(next_poll_at));
                 if pending_frame.is_some() {
                     deadline = deadline.min(next_completion_at);
                 } else if dirty && !waiting_for_lease {
@@ -533,15 +537,19 @@ fn run_engine_polling(
             // A frame deadline or returned GPU lease only makes painting
             // runnable. Neither is evidence of new engine work, and neither
             // should postpone the next scheduled timer/network poll.
-            let tick_due = mailbox.engine_woken
-                || !mailbox.commands.is_empty()
-                || Instant::now() >= next_poll_at;
+            // Commands and the periodic poll run a whole engine turn. A wake
+            // or a due timer alone only needs the engine's asynchronous work.
+            let frame_tick_due = !mailbox.commands.is_empty() || Instant::now() >= next_poll_at;
+            let tick_due = frame_tick_due
+                || mailbox.engine_woken
+                || next_pump_at.is_some_and(|at| Instant::now() >= at);
             mailbox.engine_woken = false;
             (
                 std::mem::take(&mut mailbox.commands),
                 std::mem::take(&mut mailbox.returned_frames),
                 mailbox.viewport,
                 tick_due,
+                frame_tick_due,
             )
         };
 
@@ -614,9 +622,14 @@ fn run_engine_polling(
             // dispatches and rendering updates only advance inside tick, so
             // charging its duration as well would stretch every period by the
             // engine's own work (a 10 ms tick would poll at 37 Hz, not 60).
-            let tick_started = Instant::now();
-            dirty |= backend.tick();
-            next_poll_at = (tick_started + poll_interval).max(Instant::now());
+            if frame_tick_due || !backend.pump() {
+                let tick_started = Instant::now();
+                dirty |= backend.tick();
+                next_poll_at = (tick_started + poll_interval).max(Instant::now());
+            }
+            next_pump_at = backend
+                .next_timer()
+                .map(|delay| Instant::now() + delay.max(MIN_PUMP_INTERVAL));
         }
         if snapshot_due {
             let snapshot = backend.snapshot();

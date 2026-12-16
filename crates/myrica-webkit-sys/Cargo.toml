@@ -9,6 +9,7 @@ build = "build.rs"
 
 [features]
 vulkan-probe = []
+run-loop-wake = []
 vulkan-rendering = []
 media = ["dep:scarlet-codecs", "dep:sas-client", "dep:scarlet-video-client"]
 encrypted-media = ["media", "vulkan-rendering", "dep:cdm-host"]

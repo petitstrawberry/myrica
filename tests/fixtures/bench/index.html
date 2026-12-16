@@ -1,0 +1,75 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>bench-loading</title>
+<style>
+body { margin: 0; font: 14px sans-serif; }
+#stage { position: relative; height: 600px; overflow: hidden; }
+.box { position: absolute; width: 90px; height: 28px; border-radius: 6px; color: #fff; padding: 4px; box-shadow: 0 2px 6px rgba(0,0,0,.4); }
+#tall p { margin: 8px 16px; }
+</style>
+<div id="stage"></div>
+<div id="tall"></div>
+<script>
+const now = () => performance.now();
+const result = {};
+const phase = name => { document.title = "bench-phase:" + name; };
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function timeoutChain(ms) {
+  return new Promise(resolve => {
+    const start = now(); let count = 0;
+    (function step() { count++; if (now() - start < ms) setTimeout(step, 0); else resolve(count); })();
+  });
+}
+function channelChain(ms) {
+  return new Promise(resolve => {
+    const channel = new MessageChannel(); const start = now(); let count = 0;
+    channel.port1.onmessage = () => { count++; if (now() - start < ms) channel.port2.postMessage(0); else resolve(count); };
+    channel.port2.postMessage(0);
+  });
+}
+function frames(ms, each) {
+  return new Promise(resolve => {
+    const start = now(); let count = 0, last = start, worst = 0;
+    requestAnimationFrame(function step(time) {
+      const t = now(); worst = Math.max(worst, t - last); last = t; count++;
+      if (each) each(t - start);
+      if (t - start < ms) requestAnimationFrame(step); else resolve({ count, worst: Math.round(worst) });
+    });
+  });
+}
+async function fetchChain(n) {
+  const start = now();
+  for (let i = 0; i < n; i++) await (await fetch("ping.txt?" + i, { cache: "no-store" })).text();
+  return Math.round(now() - start);
+}
+async function run() {
+  await sleep(300);
+  phase("timeout"); result.timeout0_per_s = await timeoutChain(1000);
+  phase("channel"); result.channel_per_s = await channelChain(1000);
+  phase("raf"); result.raf = await frames(1000);
+  phase("fetch"); result.fetch20_ms = await fetchChain(20);
+
+  const stage = document.getElementById("stage"); const boxes = [];
+  for (let i = 0; i < 300; i++) {
+    const box = document.createElement("div"); box.className = "box"; box.textContent = "box " + i;
+    box.style.background = "hsl(" + (i * 7 % 360) + " 70% 45%)"; stage.appendChild(box); boxes.push(box);
+  }
+  phase("paint");
+  result.paint = await frames(3000, t => {
+    for (let i = 0; i < boxes.length; i++) {
+      boxes[i].style.left = (400 + 380 * Math.sin(t / 700 + i)) + "px";
+      boxes[i].style.top = (280 + 260 * Math.cos(t / 900 + i * 1.3)) + "px";
+    }
+  });
+  stage.remove();
+  const tall = document.getElementById("tall"); let html = "";
+  for (let i = 0; i < 1500; i++) html += "<p>Paragraph " + i + " — the quick brown fox jumps over the lazy dog. 素早い茶色の狐。</p>";
+  tall.innerHTML = html;
+  await sleep(300);
+  phase("scroll");
+  result.scroll = await frames(3000, () => window.scrollBy(0, 24));
+  document.title = "bench-done:" + JSON.stringify(result);
+}
+run().catch(error => { document.title = "bench-error:" + error; });
+</script>
