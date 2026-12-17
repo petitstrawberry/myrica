@@ -37,15 +37,24 @@ fn run() -> Result<(), String> {
             return Err(error);
         }
         let title = snapshot.title;
-        let next = title
-            .strip_prefix("bench-phase:")
-            .map(str::to_owned)
-            .or_else(|| title.starts_with("bench-done:").then(|| String::from("done")));
+        let (next, partial) = match title.strip_prefix("bench-phase:") {
+            Some(rest) => match rest.split_once(' ') {
+                Some((name, partial)) => (Some(name.to_owned()), Some(partial)),
+                None => (Some(rest.to_owned()), None),
+            },
+            None => (
+                title.starts_with("bench-done:").then(|| String::from("done")),
+                None,
+            ),
+        };
         if let Some(next) = next.filter(|next| *next != phase) {
             println!(
                 "MYRICA_BENCH_PHASE name={phase} ms={} output_frames={frames}",
                 phase_started.elapsed().as_millis()
             );
+            if let Some(partial) = partial {
+                println!("MYRICA_BENCH_PARTIAL {partial}");
+            }
             phase = next;
             phase_started = Instant::now();
             frames = 0;

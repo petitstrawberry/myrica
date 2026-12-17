@@ -12,7 +12,8 @@ body { margin: 0; font: 14px sans-serif; }
 <script>
 const now = () => performance.now();
 const result = {};
-const phase = name => { document.title = "bench-phase:" + name; };
+// The results so far ride along, so a run that dies later still reports them.
+const phase = name => { document.title = "bench-phase:" + name + " " + JSON.stringify(result); };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function timeoutChain(ms) {

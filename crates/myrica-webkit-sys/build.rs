@@ -86,7 +86,10 @@ fn prepare() -> PathBuf {
         .arg("--dependencies")
         .arg(bootstrap.join("dependencies/prefix"))
         .arg("--font-sources")
-        .arg(bootstrap.join("fonts"));
+        .arg(bootstrap.join("fonts"))
+        // Parallelism does not change the output, so it is not a rerun trigger.
+        .arg("--jobs")
+        .arg(env::var("MYRICA_WEBKIT_JOBS").unwrap_or_else(|_| "4".into()));
     for (argument, variable, fallback) in [
         ("--cc", "SCARLET_NATIVE_CC", "clang"),
         ("--cxx", "SCARLET_NATIVE_CXX", "clang++"),
