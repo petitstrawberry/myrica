@@ -15,6 +15,11 @@ path = "examples/webkit_smoke.rs"
 required-features = ["backend-webkit"]
 
 [[example]]
+name = "webkit-bench"
+path = "examples/webkit_bench.rs"
+required-features = ["backend-webkit"]
+
+[[example]]
 name = "webkit-threaded-presentation"
 path = "examples/webkit_threaded_presentation.rs"
 required-features = ["backend-webkit-vulkan"]
