@@ -10,14 +10,14 @@ use scarlet_ui::graphics;
 use scarlet_ui::prelude::*;
 use scarlet_ui::{
     Application, ComponentElement, Element, ExternalGpuSurface, Listenable, SgfxCanvas,
-    SgfxCanvasFrame, SgfxCanvasHandle, SgfxTexture, Size, View, Window, WindowContentLayout,
-    WindowDecoration, generate_state_id,
+    SgfxCanvasFrame, SgfxCanvasHandle, SgfxFrameLease, SgfxTexture, Size, View, Window,
+    WindowContentLayout, WindowDecoration, generate_state_id,
 };
 use scarlet_ui::{hstack, vstack};
 
 use crate::backend::{
     BackendKind, BrowserFrame, BrowserInput, BrowserKey, BrowserModifiers, BrowserMouseButton,
-    BrowserSnapshot, BrowserViewport, BrowserWorker, GpuImageCache, PresentationLeases,
+    BrowserSnapshot, BrowserViewport, BrowserWorker, GpuImageCache,
 };
 
 const WINDOW_WIDTH: f32 = 1_100.0;
@@ -36,7 +36,9 @@ pub struct MyricaApp {
     // The outer state switches view kind only once a GPU page arrives. Further
     // frames notify the inner paint state without rebuilding browser chrome.
     gpu_surface: State<Option<State<Arc<SgfxTexture>>>>,
-    presentation_leases: Rc<RefCell<PresentationLeases>>,
+    /// Lease of the page image in `gpu_surface`. ScarletUI adds the references
+    /// of frames that the GPU has not finished with.
+    surface_lease: State<Option<SgfxFrameLease>>,
     gpu_image_cache: Rc<RefCell<GpuImageCache<SgfxTexture>>>,
     webview_size: State<Size>,
     webview_focused: State<bool>,
@@ -87,7 +89,7 @@ impl MyricaApp {
             canvas_handle: SgfxCanvasHandle::new(),
             canvas_frame: State::new(generate_state_id(), initial_frame),
             gpu_surface: State::new(generate_state_id(), None),
-            presentation_leases: Rc::new(RefCell::new(PresentationLeases::default())),
+            surface_lease: State::new(generate_state_id(), None),
             gpu_image_cache: Rc::new(RefCell::new(GpuImageCache::default())),
             webview_size: State::new(generate_state_id(), webview_size),
             webview_focused: State::new(generate_state_id(), false),
@@ -148,7 +150,8 @@ impl MyricaApp {
         let page = if let Some(texture) = self.gpu_surface.get() {
             Either::A(
                 ExternalGpuSurface::from_state(webview_size.width, webview_size.height, texture)
-                    .damage(self.surface_damage.clone()),
+                    .damage(self.surface_damage.clone())
+                    .lease(self.surface_lease.clone()),
             )
         } else {
             Either::B(SgfxCanvas::from_state(
@@ -217,7 +220,7 @@ impl MyricaApp {
     /// Stop the owner even if retained window callbacks still hold shell state.
     pub fn shutdown(&self) {
         self.gpu_image_cache.borrow_mut().clear();
-        self.presentation_leases.borrow_mut().clear();
+        self.surface_lease.set(None);
         self.backend.borrow_mut().shutdown();
     }
 
@@ -247,6 +250,9 @@ impl MyricaApp {
         let damage = accumulate_damage(&mut self.staged_damage.borrow_mut(), damage);
         self.surface_damage.set(damage);
         let texture = frame.try_external_gpu_texture(&mut self.gpu_image_cache.borrow_mut())?;
+        // The surface reads its lease when the texture change repaints it.
+        self.surface_lease
+            .set(lease.map(|lease| SgfxFrameLease::new(lease)));
         if let Some(texture) = texture {
             self.set_gpu_surface(texture);
         } else {
@@ -256,7 +262,6 @@ impl MyricaApp {
                 self.gpu_surface.set(None);
             }
         }
-        self.presentation_leases.borrow_mut().stage(lease);
         Ok(())
     }
 
@@ -281,6 +286,13 @@ impl MyricaApp {
                 .set(latest.text_input.as_ref().map(|input| {
                     let [x, y, width, height] = input.cursor_rect;
                     TextInputElementState {
+                        editor_id: None,
+                        // The engine reports the caret, not the bounds of its
+                        // editable element, so the whole page is the editor.
+                        input_rect: scarlet_ui::Rect::new(
+                            scarlet_ui::Point::ZERO,
+                            self.webview_size.get(),
+                        ),
                         cursor_rect: scarlet_ui::Rect::new(
                             scarlet_ui::Point::new(x, y),
                             Size::new(width, height),
@@ -310,8 +322,8 @@ impl View for MyricaApp {
     }
 
     fn listenables(&self) -> Vec<&dyn Listenable> {
+        // Not `address`: only its field shows it, and observes it by itself.
         vec![
-            &self.address,
             &self.snapshot,
             &self.webview_size,
             &self.webview_focused,
@@ -355,6 +367,13 @@ impl Application for MyricaApp {
     fn on_idle(&mut self) {
         self.settings.widevine.borrow_mut().poll();
         self.synchronize_backend_state();
+    }
+
+    fn on_waker_changed(&mut self, waker: scarlet_ui::ApplicationWaker) {
+        // Show completed page frames at once, not on the next idle tick.
+        self.backend
+            .borrow_mut()
+            .set_ui_wake(Arc::new(move || waker.wake()));
     }
 
     fn on_window_close_requested(&mut self, context: &scarlet_ui::WindowContext) -> bool {
@@ -424,9 +443,6 @@ impl Application for MyricaApp {
         if context.scene_key.as_str() == crate::settings::SCENE_KEY {
             return;
         }
-        // ScarletUI has completed GPU sampling before this callback. Return
-        // the previous page image only after its replacement was presented.
-        self.presentation_leases.borrow_mut().presented();
         self.staged_damage.borrow_mut().take();
     }
 
@@ -1245,20 +1261,8 @@ mod tests {
     }
 
     #[test]
-    fn settings_presentation_cannot_release_page_images_or_change_page_fullscreen() {
-        use std::sync::Mutex;
+    fn settings_presentation_cannot_consume_page_damage_or_change_page_fullscreen() {
         let mut app = MyricaApp::new("about:blank").unwrap();
-        let returned = Arc::new(Mutex::new(Vec::new()));
-        let lease = |token| {
-            let returned = Arc::clone(&returned);
-            crate::backend::FrameLease::new(
-                token,
-                Arc::new(move |id| returned.lock().unwrap().push(id)),
-            )
-        };
-        app.presentation_leases.borrow_mut().stage(Some(lease(1)));
-        app.presentation_leases.borrow_mut().presented();
-        app.presentation_leases.borrow_mut().stage(Some(lease(2)));
         *app.staged_damage.borrow_mut() = Some(None);
         let mut context = scarlet_ui::WindowContext {
             window_id: scarlet_ui::WindowId::generate(),
@@ -1269,12 +1273,10 @@ mod tests {
         };
         app.on_frame_presented(&context);
         app.on_window_fullscreen_changed(&context, true);
-        assert!(returned.lock().unwrap().is_empty());
         assert_eq!(*app.staged_damage.borrow(), Some(None));
         assert!(!app.fullscreen.get());
         context.scene_key = scarlet_ui::SceneWindowKey::main();
         app.on_frame_presented(&context);
-        assert_eq!(*returned.lock().unwrap(), [1]);
         assert_eq!(*app.staged_damage.borrow(), None);
         app.shutdown();
     }

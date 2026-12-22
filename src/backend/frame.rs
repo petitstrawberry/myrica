@@ -109,6 +109,9 @@ impl<T> Default for GpuImageCache<T> {
     }
 }
 impl<T> GpuImageCache<T> {
+    /// WebCore's `ScarletLayerTree::Output::slotCount`.
+    const CAPACITY: usize = 4;
+
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
     }
@@ -143,9 +146,9 @@ impl<T> GpuImageCache<T> {
             return Ok(image);
         }
         let image = create()?;
-        // Match WebCore's three output slots so rotating between them never
+        // Match WebCore's output slots so rotating between them never
         // reimports an allocation that is still part of the active viewport.
-        if self.entries.len() == 3 {
+        if self.entries.len() == Self::CAPACITY {
             self.entries.remove(0);
         }
         self.entries
@@ -312,7 +315,7 @@ mod gpu_image_cache_tests {
     }
 
     #[test]
-    fn three_entry_lru_retires_only_cache_ownership() {
+    fn full_lru_retires_only_cache_ownership() {
         let drops = Rc::new(Cell::new(0));
         let mut cache = GpuImageCache::default();
         let first = cache
@@ -331,10 +334,15 @@ mod gpu_image_cache_tests {
                 .get_or_try_insert(3, 4, 4, || Ok(Arc::new(Resource(Rc::clone(&drops)))))
                 .unwrap(),
         );
-        assert_eq!(cache.entries.len(), 3);
         drop(
             cache
                 .get_or_try_insert(4, 4, 4, || Ok(Arc::new(Resource(Rc::clone(&drops)))))
+                .unwrap(),
+        );
+        assert_eq!(cache.entries.len(), 4);
+        drop(
+            cache
+                .get_or_try_insert(5, 4, 4, || Ok(Arc::new(Resource(Rc::clone(&drops)))))
                 .unwrap(),
         );
         assert_eq!(
@@ -343,7 +351,7 @@ mod gpu_image_cache_tests {
                 .iter()
                 .map(|entry| entry.0)
                 .collect::<Vec<_>>(),
-            vec![1, 3, 4]
+            vec![1, 3, 4, 5]
         );
         assert_eq!(Arc::strong_count(&first), 2);
         assert_eq!(
@@ -355,9 +363,9 @@ mod gpu_image_cache_tests {
         drop(second);
         assert_eq!(drops.get(), 1);
         cache.clear();
-        assert_eq!(drops.get(), 3);
-        drop(first);
         assert_eq!(drops.get(), 4);
+        drop(first);
+        assert_eq!(drops.get(), 5);
     }
 
     #[test]

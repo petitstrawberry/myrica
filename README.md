@@ -111,9 +111,9 @@ loader, SGFX ICD and VirGL backend. Both profiles build in release mode.
 
 The AArch64 Scarlet desktop bundle selects `backend-webkit-vulkan`. WebCore
 paints directly into shared BGRA GPU images. ScarletUI imports those images on
-the UI thread without a CPU page readback, conversion or upload. Two leased
-images provide backpressure: an image becomes reusable only after the UI has
-finished sampling its replacement. Unchanged pages retain their current image.
+the UI thread without a CPU page readback, conversion or upload. Four leased
+images provide backpressure: an image becomes reusable once the GPU has finished
+every UI frame that samples it. Unchanged pages retain their current image.
 The default Cargo features retain Blitz for desktop development and other
 Scarlet architectures.
 
@@ -123,7 +123,7 @@ desktop recipe with the same Vulkan page profile as the browser. It checks
 native C++ TLS, Rust TLS and errno isolation across four threads, then three
 Ganesh create/draw/readback/destroy cycles. Its page contract exercises actual
 WebCore DOM, rounded CSS, text, JavaScript and clicks at Retina scale, checks
-two-image backpressure, and verifies that leased images remain unchanged.
+lease backpressure, and verifies that leased images remain unchanged.
 Diagnostic readback is used only by these checks, not by browser presentation.
 
 Run the installed binary on Scarlet:

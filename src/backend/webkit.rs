@@ -56,6 +56,22 @@ impl WebKitBackend {
             unsafe { ffi::scarlet_webview_initialize(ffi::Bytes::from_str(&font_config)) },
             "initialize WebCore",
         )?;
+        // WebCore's run loop reports work queued from any thread, so timers
+        // and callbacks need not wait for the next frame poll. The context is
+        // leaked on purpose: native threads may still signal during teardown.
+        {
+            unsafe extern "C" fn wake_owner(context: *mut std::ffi::c_void) {
+                // SAFETY: `context` is the leaked callback registered below.
+                unsafe { (*context.cast::<WakeCallback>())() }
+            }
+            let context = Box::into_raw(Box::new(Arc::clone(&wake)));
+            // SAFETY: Registered on the owner thread before any view exists; the
+            // callback only signals the worker and never re-enters the engine.
+            check(
+                unsafe { ffi::scarlet_webview_set_wake_callback(Some(wake_owner), context.cast()) },
+                "register WebCore wake callback",
+            )?;
+        }
         let configuration = ffi::Configuration {
             abi_version: ffi::ABI_VERSION,
             width: 960,
@@ -669,6 +685,40 @@ impl BrowserBackend for WebKitBackend {
                 true
             }
         }
+    }
+
+    fn pump(&mut self) -> bool {
+        let result = (|| {
+            self.poll_requests()?;
+            self.drain_completions()?;
+            // SAFETY: Native timers and callbacks run only on the view owner.
+            check(
+                unsafe { ffi::scarlet_webview_pump(self.view.as_ptr()) },
+                "pump WebCore",
+            )?;
+            self.poll_requests()?;
+            self.refresh_state()?;
+            let mut ready = 0;
+            // SAFETY: Owner-thread query; it neither paints nor runs script.
+            check(
+                unsafe {
+                    ffi::scarlet_webview_rendering_update_ready(self.view.as_ptr(), &mut ready)
+                },
+                "query deferred WebCore rendering update",
+            )?;
+            Ok::<_, BackendError>(ready == 0)
+        })();
+        result.unwrap_or_else(|error| {
+            self.fail(error);
+            true
+        })
+    }
+
+    fn next_timer(&mut self) -> Option<Duration> {
+        let mut micros = u64::MAX;
+        // SAFETY: Reads the owner thread's timer heap without running it.
+        let status = unsafe { ffi::scarlet_webview_next_timer(self.view.as_ptr(), &mut micros) };
+        (status == ffi::OK && micros != u64::MAX).then(|| Duration::from_micros(micros))
     }
 
     #[cfg(feature = "backend-webkit-vulkan")]

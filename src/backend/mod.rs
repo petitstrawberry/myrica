@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 mod frame;
 mod frame_lease;
@@ -9,7 +10,7 @@ mod worker;
 
 pub use frame::BrowserFrame;
 pub(crate) use frame::{BrowserDraw, BrowserTexture, BrowserTextureSource, GpuImageCache};
-pub(crate) use frame_lease::{FrameLease, PresentationLeases};
+pub(crate) use frame_lease::FrameLease;
 pub use worker::{BrowserViewport, BrowserWorker};
 
 #[cfg(feature = "backend-blitz")]
@@ -266,6 +267,9 @@ pub trait BrowserFrameSource: Send {
         None
     }
     fn poll(&mut self) -> Result<Option<PresentedFrame>, BackendError>;
+    /// Report each frame that `poll` can return, from any thread. A source that
+    /// cannot is only noticed by the UI's next idle tick.
+    fn set_ready_callback(&mut self, _ready: WakeCallback) {}
 }
 
 /// Optional input routing independent of the document owner. An accepted event
@@ -328,6 +332,20 @@ pub trait BrowserBackend {
     ///
     /// Returns `true` when externally visible state changed.
     fn tick(&mut self) -> bool;
+
+    /// Run asynchronous engine work that is due now (timers, cross-thread
+    /// callbacks, network deliveries) without beginning a frame, so that work
+    /// is not paced by the frame clock. `false` means the caller must `tick`
+    /// now: the engine cannot separate the two, or it has become ready for a
+    /// rendering update which an earlier tick had to hold back.
+    fn pump(&mut self) -> bool {
+        false
+    }
+
+    /// Time until the engine's next timer is due, when it can tell.
+    fn next_timer(&mut self) -> Option<Duration> {
+        None
+    }
 
     /// Build a retained SGFX frame for the current web view.
     fn render(&mut self, width: u32, height: u32, scale: f32) -> BrowserFrame;

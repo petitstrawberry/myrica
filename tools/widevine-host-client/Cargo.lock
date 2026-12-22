@@ -13,12 +13,12 @@ dependencies = [
 [[package]]
 name = "scarlet-abi"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/Scarlet?rev=5d0fe3ac8c97289a28599bac22fca4ac26a5f9ca#5d0fe3ac8c97289a28599bac22fca4ac26a5f9ca"
+source = "git+https://github.com/petitstrawberry/Scarlet?rev=af372a1a3ab81694e29fbba8a4090eb001737392#af372a1a3ab81694e29fbba8a4090eb001737392"
 
 [[package]]
 name = "scarlet-os"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/Scarlet?rev=5d0fe3ac8c97289a28599bac22fca4ac26a5f9ca#5d0fe3ac8c97289a28599bac22fca4ac26a5f9ca"
+source = "git+https://github.com/petitstrawberry/Scarlet?rev=af372a1a3ab81694e29fbba8a4090eb001737392#af372a1a3ab81694e29fbba8a4090eb001737392"
 dependencies = [
  "scarlet-abi",
  "scarlet-sys",
@@ -27,7 +27,7 @@ dependencies = [
 [[package]]
 name = "scarlet-sys"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/Scarlet?rev=5d0fe3ac8c97289a28599bac22fca4ac26a5f9ca#5d0fe3ac8c97289a28599bac22fca4ac26a5f9ca"
+source = "git+https://github.com/petitstrawberry/Scarlet?rev=af372a1a3ab81694e29fbba8a4090eb001737392#af372a1a3ab81694e29fbba8a4090eb001737392"
 dependencies = [
  "scarlet-abi",
 ]
