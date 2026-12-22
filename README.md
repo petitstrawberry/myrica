@@ -197,8 +197,9 @@ WebGL/WebGPU, popup windows, downloads, clipboard, file uploads, WebSockets,
 service workers, and IME preedit are unavailable.
 Identity HTTP responses deliver headers and bounded body chunks before EOF,
 with bounded transport-to-Page queues. Redirects, response policies and cookies
-remain in WebCore. Compressed responses still use the strict bounded whole-entity
-decoder before chunk delivery. TCP window scaling is separate kernel work and
+remain in WebCore. Compressed responses are decoded and delivered as they
+arrive. Each encoding layer is bounded and strictly validated, so an error can
+follow bytes that WebCore already has. TCP window scaling is separate kernel work and
 is currently absent; this transport change does not remove the 65,535-byte
 advertised TCP receive-window limit.
 URLs containing embedded usernames or passwords are rejected explicitly.
