@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use myrica_webkit_sys as ffi;
 
-use super::super::{BackendError, BrowserFrameSource, BrowserViewport, FrameLease, PresentedFrame};
+use super::super::{
+    BackendError, BrowserFrameSource, BrowserViewport, FrameLease, PresentedFrame, WakeCallback,
+};
 use super::{check, frame::FrameRenderer};
 
 struct Output(NonNull<ffi::CompositorOutput>);
@@ -87,9 +89,44 @@ pub(super) struct FrameSource {
     renderer: FrameRenderer,
     logged: bool,
     maximum_dimension: u32,
+    // Context of the registered native callback; boxed for a stable address.
+    ready: Option<Box<WakeCallback>>,
+}
+
+impl Drop for FrameSource {
+    fn drop(&mut self) {
+        // The lease and input endpoints may outlive this source. The callback
+        // must not outlive its context.
+        self.register_ready(None);
+    }
+}
+
+unsafe extern "C" fn frame_ready(context: *mut std::ffi::c_void) {
+    // SAFETY: `register_ready` keeps the callback alive while it is registered.
+    unsafe { (*context.cast::<WakeCallback>())() }
 }
 
 impl FrameSource {
+    fn register_ready(&mut self, ready: Option<Box<WakeCallback>>) {
+        let (callback, context) = match &ready {
+            Some(ready) => (
+                Some(frame_ready as unsafe extern "C" fn(*mut std::ffi::c_void)),
+                std::ptr::from_ref::<WakeCallback>(ready).cast_mut().cast(),
+            ),
+            None => (None, std::ptr::null_mut()),
+        };
+        // SAFETY: The endpoint is live, and replacing its callback waits for a
+        // running call, so the previous context is unused once this returns.
+        unsafe {
+            ffi::scarlet_webview_output_set_ready_callback(
+                self.output.0.as_ptr(),
+                callback,
+                context,
+            )
+        };
+        self.ready = ready;
+    }
+
     pub(super) fn input_sink(&self) -> Arc<dyn super::super::BrowserInputSink> {
         Arc::new(InputSink {
             output: Arc::clone(&self.output),
@@ -124,6 +161,7 @@ impl FrameSource {
             renderer: FrameRenderer::new(),
             logged: false,
             maximum_dimension,
+            ready: None,
         })
     }
 }
@@ -131,6 +169,9 @@ impl FrameSource {
 impl BrowserFrameSource for FrameSource {
     fn maximum_surface_dimension(&self) -> Option<u32> {
         Some(self.maximum_dimension)
+    }
+    fn set_ready_callback(&mut self, ready: WakeCallback) {
+        self.register_ready(Some(Box::new(ready)));
     }
     fn poll(&mut self) -> Result<Option<PresentedFrame>, BackendError> {
         let mut frame = ffi::GpuFrame::default();

@@ -95,6 +95,9 @@ fn gpu_page_contract() -> Result<(), String> {
             if std::env::args().any(|argument| argument == "--canvas-input") {
                 return canvas_input_contract(view);
             }
+            if std::env::args().any(|argument| argument == "--resize-only") {
+                return resize_extent_contract(view);
+            }
             if std::env::args().any(|argument| argument == "--compositor-only") {
                 compositor_page_contract(view)?;
                 filter_bounds_contract(view)?;
@@ -179,15 +182,34 @@ function yellow(){document.getElementById('r').style.background='yellow';}</scri
             verify_gpu_pixels(view, second.generation, [0, 0, 255, 255], [0, 255, 0, 255])?;
             // Changing DOM/painting a second image must not mutate a leased first image.
             verify_gpu_pixels(view, first.generation, [0, 0, 255, 255], [255, 0, 0, 255])?;
-            let mut capacity = 99;
-            check(
-                ffi::scarlet_webview_gpu_frame_capacity(view, &mut capacity),
-                "capacity",
-            )?;
-            if capacity != 0 {
-                return Err("two live frames did not apply backpressure".into());
+            // Lease every remaining output slot, however many there are, so the
+            // only image that can be reused below is A.
+            let mut fillers = Vec::new();
+            loop {
+                let mut capacity = 99;
+                check(
+                    ffi::scarlet_webview_gpu_frame_capacity(view, &mut capacity),
+                    "capacity",
+                )?;
+                if capacity == 0 {
+                    break;
+                }
+                if fillers.len() == 8 {
+                    return Err("live frames never applied backpressure".into());
+                }
+                click_fixture(view, 240.0, 160.0)?;
+                let blue = if fillers.len() % 2 == 0 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 255, 0, 255]
+                };
+                let native = acquire_expected_gpu(view, (320, 224), [0, 0, 255, 255], blue)?;
+                fillers.push(ContractGpuFrame { view, native });
             }
-            // A second, distant damage rect arrives while both images remain
+            if fillers.len() % 2 == 1 {
+                click_fixture(view, 240.0, 160.0)?;
+            }
+            // A second, distant damage rect arrives while all images remain
             // leased. Reusing A must accumulate B's green update as well.
             click_fixture(view, 240.0, 40.0)?;
             let mut blocked = ffi::GpuFrame::default();
@@ -195,7 +217,7 @@ function yellow(){document.getElementById('r').style.background='yellow';}</scri
                 || blocked.handle != -1
                 || blocked.generation != 0
             {
-                return Err("dirty page bypassed two-image lease backpressure".into());
+                return Err("dirty page bypassed lease backpressure".into());
             }
             verify_gpu_pixels(view, first.generation, [0, 0, 255, 255], [255, 0, 0, 255])?;
             verify_gpu_pixels(view, second.generation, [0, 0, 255, 255], [0, 255, 0, 255])?;
@@ -238,6 +260,7 @@ function yellow(){document.getElementById('r').style.background='yellow';}</scri
             println!(
                 "PASS: GPU allocation IDs A={first_id} B={second_id}, A reuse accumulates distant damage, painted_pixels={painted}"
             );
+            drop(fillers);
             close_frame(third.handle);
             check(
                 ffi::scarlet_webview_release_gpu_frame(view, third.generation),
@@ -280,11 +303,12 @@ function yellow(){document.getElementById('r').style.background='yellow';}</scri
             )?;
             verify_stale_image_id(view, second.generation)?;
             println!(
-                "PASS: WebCore DOM/CSS/JS/input Retina GPU pages, two-image backpressure and immutable leased readback"
+                "PASS: WebCore DOM/CSS/JS/input Retina GPU pages, lease backpressure and immutable leased readback"
             );
             compositor_page_contract(view)?;
             filter_bounds_contract(view)?;
             pending_cover_boundary_contract(view)?;
+            resize_extent_contract(view)?;
             let mut compositor = ffi::CompositingStatistics::default();
             if ffi::scarlet_webview_compositing_statistics(view, &mut compositor) == ffi::OK {
                 // Start an actual GPU update and immediately destroy its owner.
@@ -870,6 +894,54 @@ unsafe fn await_contract_frame(
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+}
+
+// The compositor draws on its own thread while an animation runs. Once the view
+// has a new size, no frame of the previous one may still be handed out.
+#[cfg(feature = "backend-webkit-vulkan")]
+unsafe fn resize_extent_contract(
+    view: *mut myrica_webkit_sys::ScarletWebView,
+) -> Result<(), String> {
+    use myrica_webkit_sys as ffi;
+    const RESIZES: u32 = 160;
+    unsafe {
+        contract_navigation(
+            view,
+            "https://myrica.test/resize-animation",
+            "<!doctype html><style>html,body{margin:0;background:#2468ac}@keyframes m{to{transform:translateX(200px)}}div{width:80px;height:80px;background:#fc0;animation:m .4s linear infinite alternate}</style><div></div>",
+        )
+    }?;
+    unsafe {
+        await_contract_frame(view, |pixels, width| {
+            contract_pixel(pixels, width, 8, 200, [36, 104, 172, 255])
+        })
+    }?;
+    for index in 0..RESIZES {
+        let (width, height) = if index % 2 == 0 {
+            (640, 480)
+        } else {
+            (704, 512)
+        };
+        // Meet the animation at different points of its frame interval.
+        std::thread::sleep(std::time::Duration::from_micros(
+            u64::from(index % 17) * 1000,
+        ));
+        check(
+            unsafe { ffi::scarlet_webview_resize(view, width, height, 1.0) },
+            "resize an animated page",
+        )?;
+        let (frame, _) = unsafe { await_contract_frame(view, |_, _| Ok(())) }?;
+        if (frame.native.width, frame.native.height) != (width, height) {
+            return Err(format!(
+                "resize {index} to {width}x{height} returned a frame of {}x{}",
+                frame.native.width, frame.native.height
+            ));
+        }
+    }
+    println!(
+        "PASS: {RESIZES} resizes of an animated page never return a frame of the previous size"
+    );
+    Ok(())
 }
 
 // Drain only genuine pending rendering updates. Static fixtures have no timers

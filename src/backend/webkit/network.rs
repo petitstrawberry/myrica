@@ -5,7 +5,7 @@
 //! network workers. Response events cross bounded channels to the browser thread.
 
 use std::collections::HashMap;
-use std::io::{self, Read};
+use std::io::{self, Write};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::mpsc;
@@ -20,6 +20,7 @@ use crate::backend::{BackendError, WakeCallback};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CONTENT_ENCODINGS: usize = 16;
+const EVENT_BYTES: usize = 64 * 1024;
 const NETWORK_STACK_BYTES: usize = 8 * 1024 * 1024;
 const USER_AGENT: &str = "Myrica/0.1 (+https://github.com/petitstrawberry/myrica)";
 
@@ -254,12 +255,23 @@ async fn fetch(
     let request_has_entity = method != reqwest::Method::HEAD;
     let empty_post = method == reqwest::Method::POST && request.body.is_empty();
     let mut has_request_framing = false;
+    let mut chooses_encoding = false;
+    // As in other browsers, only TLS connections offer Brotli: some HTTP
+    // intermediaries damage encodings that they do not know.
+    let accepted_encodings = if url.scheme() == "https" {
+        "gzip, deflate, br"
+    } else {
+        "gzip, deflate"
+    };
     let mut builder = client.request(method, url);
     for (name, value) in request.headers {
         let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
             .map_err(|error| format!("invalid request header name: {error}"))?;
         has_request_framing |=
             name == reqwest::header::CONTENT_LENGTH || name == reqwest::header::TRANSFER_ENCODING;
+        // A range counts encoded bytes, so its parts cannot be decoded alone.
+        chooses_encoding |=
+            name == reqwest::header::ACCEPT_ENCODING || name == reqwest::header::RANGE;
         // The C ABI presents HTTP ByteString octets as Unicode Latin-1
         // characters. Encode that mapping back to bytes, never to UTF-8.
         let bytes = value
@@ -272,6 +284,9 @@ async fn fetch(
         let value = reqwest::header::HeaderValue::from_bytes(&bytes)
             .map_err(|error| format!("invalid request header value: {error}"))?;
         builder = builder.header(name, value);
+    }
+    if !chooses_encoding {
+        builder = builder.header(reqwest::header::ACCEPT_ENCODING, accepted_encodings);
     }
     // Hyper treats an empty body as end-of-stream and does not infer an
     // entity length. Frame a zero-byte POST explicitly for servers requiring
@@ -314,11 +329,13 @@ async fn fetch(
             )
         })
         .collect();
-    let encoded = response_has_entity
-        && headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("content-encoding")
-                && !value.trim().eq_ignore_ascii_case("identity")
-        });
+    let mut decoder = if response_has_entity {
+        EntityDecoder::new(&headers, MAX_BODY_BYTES)?
+    } else {
+        None
+    };
+    // Publish headers at once and decode each chunk as it arrives, so that
+    // WebCore parses and preloads while the rest is still on the network.
     let metadata = FetchResponse {
         final_url,
         status,
@@ -326,36 +343,31 @@ async fn fetch(
         headers,
         body: Vec::new(),
     };
-    // Encoded documents still use the existing strict, bounded decoder. Media
-    // segments and ordinary identity responses can reach WebCore immediately.
-    if !encoded {
-        publish(events, id, NetworkEvent::Response(metadata)).await?;
-        let mut length = 0usize;
-        while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
-            length = length
-                .checked_add(chunk.len())
-                .ok_or_else(body_limit_error)?;
-            if length > MAX_BODY_BYTES {
-                return Err(body_limit_error());
-            }
-            for bytes in chunk.chunks(64 * 1024) {
-                publish(events, id, NetworkEvent::Data(bytes.to_vec())).await?;
-            }
+    publish(events, id, NetworkEvent::Response(metadata)).await?;
+    let mut received = 0usize;
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        received = received
+            .checked_add(chunk.len())
+            .filter(|&length| length <= MAX_BODY_BYTES)
+            .ok_or_else(body_limit_error)?;
+        match &mut decoder {
+            Some(decoder) => publish_data(events, id, &decoder.decode(&chunk)?).await?,
+            None => publish_data(events, id, &chunk).await?,
         }
-    } else {
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
-            append_body(&mut body, &chunk, MAX_BODY_BYTES)?;
-        }
-        let headers = metadata.headers.clone();
-        let body =
-            tokio::task::spawn_blocking(move || decode_entity(&headers, body, MAX_BODY_BYTES))
-                .await
-                .map_err(|error| format!("decode HTTP entity worker: {error}"))??;
-        publish(events, id, NetworkEvent::Response(metadata)).await?;
-        for bytes in body.chunks(64 * 1024) {
-            publish(events, id, NetworkEvent::Data(bytes.to_vec())).await?;
-        }
+    }
+    if let Some(decoder) = decoder {
+        publish_data(events, id, &decoder.finish()?).await?;
+    }
+    Ok(())
+}
+
+async fn publish_data(
+    events: &tokio::sync::mpsc::Sender<Completion>,
+    id: u64,
+    bytes: &[u8],
+) -> Result<(), String> {
+    for bytes in bytes.chunks(EVENT_BYTES) {
+        publish(events, id, NetworkEvent::Data(bytes.to_vec())).await?;
     }
     Ok(())
 }
@@ -381,179 +393,303 @@ fn profile_http_version(response: &reqwest::Response) {
 /// ResourceHandle receives entity bytes after HTTP content decoding, as it
 /// does with the Curl loader. Original headers are kept for WebCore's response
 /// policy checks; reqwest's automatic decoders would remove those headers.
-fn decode_entity(
-    headers: &[(String, String)],
-    mut body: Vec<u8>,
-    limit: usize,
-) -> Result<Vec<u8>, String> {
-    if body.len() > limit {
-        return Err(body_limit_error());
-    }
-    let mut encodings = Vec::new();
-    for (_, value) in headers
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
-    {
-        if value.trim().is_empty() {
-            continue;
+///
+/// Decodes an entity as it arrives. Every layer is bounded on its own, not just
+/// the final result, and must reach the end of its stream with a valid checksum
+/// and no trailing bytes. Errors therefore may follow delivered bytes, like a
+/// connection that breaks off.
+struct EntityDecoder {
+    /// In decoding order: the reverse of the order they were applied in.
+    layers: Vec<Layer>,
+}
+
+impl EntityDecoder {
+    /// `None` means that the entity is not encoded.
+    fn new(headers: &[(String, String)], limit: usize) -> Result<Option<Self>, String> {
+        let mut layers = Vec::new();
+        let mut count = 0usize;
+        for (_, value) in headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+        {
+            for token in value.split(',') {
+                let encoding = token.trim().to_ascii_lowercase();
+                let codec = match encoding.as_str() {
+                    // RFC 9110, 5.6.1.2: a recipient ignores empty list elements.
+                    "" => continue,
+                    "identity" => None,
+                    "gzip" | "x-gzip" => Some(Codec::Gzip(flate2::write::MultiGzDecoder::new(
+                        DecodedBytes::new(limit),
+                    ))),
+                    "deflate" => Some(Codec::Deflate(Deflate::new(limit))),
+                    "br" => Some(Codec::Brotli(Box::new(Brotli::new(limit)))),
+                    _ => return Err(format!("unsupported HTTP content encoding: {encoding}")),
+                };
+                count += 1;
+                if count > MAX_CONTENT_ENCODINGS {
+                    return Err(String::from("too many HTTP content encoding layers"));
+                }
+                layers.extend(codec.map(|codec| Layer {
+                    codec,
+                    encoding,
+                    started: false,
+                }));
+            }
         }
-        for token in value.split(',') {
-            let encoding = token.trim().to_ascii_lowercase();
-            if encoding.is_empty() {
-                return Err(String::from("invalid empty HTTP content encoding"));
-            }
-            if !matches!(
-                encoding.as_str(),
-                "gzip" | "x-gzip" | "br" | "deflate" | "identity"
-            ) {
-                return Err(format!("unsupported HTTP content encoding: {encoding}"));
-            }
-            encodings.push(encoding);
-            if encodings.len() > MAX_CONTENT_ENCODINGS {
-                return Err(String::from("too many HTTP content encoding layers"));
-            }
+        layers.reverse();
+        Ok((!layers.is_empty()).then_some(Self { layers }))
+    }
+
+    /// Everything that can be decoded now.
+    fn decode(&mut self, input: &[u8]) -> Result<Vec<u8>, String> {
+        let mut bytes = input.to_vec();
+        for layer in &mut self.layers {
+            bytes = layer.decode(&bytes)?;
+        }
+        Ok(bytes)
+    }
+
+    /// Validate the end of the entity and return what was left to decode.
+    fn finish(mut self) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        for layer in &mut self.layers {
+            let mut decoded = layer.decode(&bytes)?;
+            decoded.append(&mut layer.finish()?);
+            bytes = decoded;
+        }
+        Ok(bytes)
+    }
+}
+
+struct Layer {
+    codec: Codec,
+    encoding: String,
+    started: bool,
+}
+
+enum Codec {
+    Gzip(flate2::write::MultiGzDecoder<DecodedBytes>),
+    Deflate(Deflate),
+    Brotli(Box<Brotli>),
+}
+
+impl Layer {
+    fn decode(&mut self, input: &[u8]) -> Result<Vec<u8>, String> {
+        if input.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.started = true;
+        match &mut self.codec {
+            // Flushing hands over what the decoder still buffers.
+            Codec::Gzip(decoder) => decoder
+                .write_all(input)
+                .and_then(|()| decoder.flush())
+                .map(|()| decoder.get_mut().take()),
+            Codec::Deflate(decoder) => decoder.decode(input).map(|()| decoder.output.take()),
+            Codec::Brotli(decoder) => decoder.decode(input).map(|()| decoder.output.take()),
+        }
+        .map_err(|error| self.error(&error))
+    }
+
+    fn finish(&mut self) -> Result<Vec<u8>, String> {
+        // Servers label empty bodies with the encoding they would have used.
+        if !self.started {
+            return Ok(Vec::new());
+        }
+        match &mut self.codec {
+            Codec::Gzip(decoder) => decoder.try_finish().map(|()| decoder.get_mut().take()),
+            Codec::Deflate(decoder) => decoder.finish().map(|()| decoder.output.take()),
+            Codec::Brotli(decoder) => decoder.finish().map(|()| decoder.output.take()),
+        }
+        .map_err(|error| self.error(&error))
+    }
+
+    fn error(&self, error: &io::Error) -> String {
+        format!("invalid HTTP {} entity: {error}", self.encoding)
+    }
+}
+
+/// Output of one layer, bounded over the whole entity.
+struct DecodedBytes {
+    bytes: Vec<u8>,
+    remaining: usize,
+}
+
+impl DecodedBytes {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            remaining: limit,
         }
     }
-    // Content-Encoding lists codings in the order applied to the entity.
-    // Independently bound every reversed layer, not just the final result.
-    for encoding in encodings.into_iter().rev() {
-        body = match encoding.as_str() {
-            "identity" => body,
-            "gzip" | "x-gzip" => {
-                let mut decoder = flate2::bufread::MultiGzDecoder::new(body.as_slice());
-                read_decoded(&mut decoder, &encoding, limit)?
-            }
-            "deflate" => decode_deflate(&body, limit)?,
-            "br" => {
-                let mut decoder = StrictBrotliDecoder::new(&body);
-                read_decoded(&mut decoder, &encoding, limit)?
-            }
-            _ => unreachable!("encoding was validated above"),
+
+    fn take(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.bytes)
+    }
+}
+
+impl Write for DecodedBytes {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes.len())
+            .ok_or_else(|| io::Error::other(body_limit_error()))?;
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+const DECODE_BUFFER_BYTES: usize = 32 * 1024;
+
+fn corrupt_entity(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn incomplete_entity() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete stream")
+}
+
+/// HTTP deflate is RFC 1950 zlib. Some servers send raw RFC 1951 instead;
+/// identify the wrapper from CMF/FLG instead of retrying a corrupt zlib
+/// stream as raw data after an Adler-32 or dictionary error.
+struct Deflate {
+    /// Input held back until both wrapper bytes have arrived.
+    header: Vec<u8>,
+    inflate: Option<flate2::Decompress>,
+    buffer: Vec<u8>,
+    finished: bool,
+    output: DecodedBytes,
+}
+
+impl Deflate {
+    fn new(limit: usize) -> Self {
+        Self {
+            header: Vec::new(),
+            inflate: None,
+            buffer: vec![0; DECODE_BUFFER_BYTES],
+            finished: false,
+            output: DecodedBytes::new(limit),
+        }
+    }
+
+    fn decode(&mut self, input: &[u8]) -> io::Result<()> {
+        if self.inflate.is_some() {
+            return self.inflate(input);
+        }
+        self.header.extend_from_slice(input);
+        let &[method, flags, ..] = self.header.as_slice() else {
+            return Ok(());
         };
+        let zlib = method & 0x0f == 8
+            && method >> 4 <= 7
+            && u16::from_be_bytes([method, flags]).is_multiple_of(31);
+        self.inflate = Some(flate2::Decompress::new(zlib));
+        let input = std::mem::take(&mut self.header);
+        self.inflate(&input)
     }
-    Ok(body)
-}
 
-fn read_decoded(decoder: &mut impl Read, encoding: &str, limit: usize) -> Result<Vec<u8>, String> {
-    let mut body = Vec::new();
-    // The extra byte distinguishes a real EOF from an output limit. At the
-    // exact limit the decoder must still reach EOF and validate its checksum.
-    decoder
-        .take(limit as u64 + 1)
-        .read_to_end(&mut body)
-        .map_err(|error| format!("invalid HTTP {encoding} entity: {error}"))?;
-    if body.len() > limit {
-        return Err(body_limit_error());
+    fn inflate(&mut self, mut input: &[u8]) -> io::Result<()> {
+        let inflate = self.inflate.as_mut().expect("wrapper was identified");
+        while !self.finished {
+            let (consumed, produced) = (inflate.total_in(), inflate.total_out());
+            let status =
+                inflate.decompress(input, &mut self.buffer, flate2::FlushDecompress::None)?;
+            let consumed = (inflate.total_in() - consumed) as usize;
+            let produced = (inflate.total_out() - produced) as usize;
+            input = &input[consumed..];
+            self.output.write_all(&self.buffer[..produced])?;
+            self.finished = status == flate2::Status::StreamEnd;
+            if !self.finished && consumed == 0 && produced == 0 {
+                return if input.is_empty() {
+                    Ok(())
+                } else {
+                    Err(corrupt_entity("stalled deflate stream"))
+                };
+            }
+        }
+        if input.is_empty() {
+            Ok(())
+        } else {
+            Err(corrupt_entity("trailing bytes"))
+        }
     }
-    Ok(body)
-}
 
-fn decode_deflate(body: &[u8], limit: usize) -> Result<Vec<u8>, String> {
-    // HTTP deflate is RFC 1950 zlib. Some servers send raw RFC 1951 instead;
-    // identify the wrapper from CMF/FLG instead of retrying a corrupt zlib
-    // stream as raw data after an Adler-32 or dictionary error.
-    let zlib_header = body.len() >= 2
-        && body[0] & 0x0f == 8
-        && body[0] >> 4 <= 7
-        && u16::from_be_bytes([body[0], body[1]]) % 31 == 0;
-    let (decoded, remaining) = if zlib_header {
-        let mut decoder = flate2::bufread::ZlibDecoder::new(body);
-        let decoded = read_decoded(&mut decoder, "deflate", limit)?;
-        (decoded, decoder.get_ref().len())
-    } else {
-        let mut decoder = flate2::bufread::DeflateDecoder::new(body);
-        let decoded = read_decoded(&mut decoder, "deflate", limit)?;
-        (decoded, decoder.get_ref().len())
-    };
-    if remaining != 0 {
-        return Err(String::from("invalid HTTP deflate entity: trailing bytes"));
+    fn finish(&mut self) -> io::Result<()> {
+        self.finished.then_some(()).ok_or_else(incomplete_entity)
     }
-    Ok(decoded)
 }
 
 /// The crate's usual Read decoder accepts the nonstandard large-window
-/// extension and may return EOF before validating trailing bytes. A small
-/// Read adapter over its strict streaming API keeps standard Brotli windows
-/// and requires the entire encoded entity to be consumed before success.
-struct StrictBrotliDecoder<'a> {
-    input: &'a [u8],
-    input_offset: usize,
-    available_in: usize,
-    total_out: usize,
+/// extension and may return EOF before validating trailing bytes. Its strict
+/// streaming API keeps standard Brotli windows, and requires the entire
+/// encoded entity to be consumed before success.
+struct Brotli {
     state: brotli_decompressor::BrotliState<
         brotli_decompressor::StandardAlloc,
         brotli_decompressor::StandardAlloc,
         brotli_decompressor::StandardAlloc,
     >,
+    total_out: usize,
+    buffer: Vec<u8>,
     finished: bool,
+    output: DecodedBytes,
 }
 
-impl<'a> StrictBrotliDecoder<'a> {
-    fn new(input: &'a [u8]) -> Self {
+impl Brotli {
+    fn new(limit: usize) -> Self {
         Self {
-            input,
-            input_offset: 0,
-            available_in: input.len(),
-            total_out: 0,
             state: brotli_decompressor::BrotliState::new_strict(
                 brotli_decompressor::StandardAlloc::default(),
                 brotli_decompressor::StandardAlloc::default(),
                 brotli_decompressor::StandardAlloc::default(),
             ),
+            total_out: 0,
+            buffer: vec![0; DECODE_BUFFER_BYTES],
             finished: false,
+            output: DecodedBytes::new(limit),
         }
     }
-}
 
-impl Read for StrictBrotliDecoder<'_> {
-    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        if output.is_empty() || self.finished {
-            return Ok(0);
-        }
-        let mut available_out = output.len();
-        let mut output_offset = 0;
-        let result = brotli_decompressor::BrotliDecompressStream(
-            &mut self.available_in,
-            &mut self.input_offset,
-            self.input,
-            &mut available_out,
-            &mut output_offset,
-            output,
-            &mut self.total_out,
-            &mut self.state,
-        );
-        match result {
-            brotli_decompressor::BrotliResult::ResultSuccess => {
-                if self.available_in != 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "trailing Brotli bytes",
-                    ));
+    fn decode(&mut self, input: &[u8]) -> io::Result<()> {
+        let (mut offset, mut available_in) = (0, input.len());
+        while !self.finished {
+            let (mut produced, mut available_out) = (0, self.buffer.len());
+            let result = brotli_decompressor::BrotliDecompressStream(
+                &mut available_in,
+                &mut offset,
+                input,
+                &mut available_out,
+                &mut produced,
+                &mut self.buffer,
+                &mut self.total_out,
+                &mut self.state,
+            );
+            self.output.write_all(&self.buffer[..produced])?;
+            match result {
+                brotli_decompressor::BrotliResult::ResultSuccess => self.finished = true,
+                brotli_decompressor::BrotliResult::NeedsMoreInput if available_out != 0 => {
+                    return Ok(());
                 }
-                self.finished = true;
-                Ok(output_offset)
+                // A full buffer leaves decoded bytes behind in the decoder.
+                brotli_decompressor::BrotliResult::NeedsMoreInput => {}
+                brotli_decompressor::BrotliResult::NeedsMoreOutput if produced != 0 => {}
+                _ => return Err(corrupt_entity("corrupt stream")),
             }
-            brotli_decompressor::BrotliResult::NeedsMoreOutput if output_offset != 0 => {
-                Ok(output_offset)
-            }
-            brotli_decompressor::BrotliResult::NeedsMoreInput => Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "incomplete Brotli stream",
-            )),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "corrupt Brotli stream",
-            )),
+        }
+        if available_in == 0 {
+            Ok(())
+        } else {
+            Err(corrupt_entity("trailing bytes"))
         }
     }
-}
 
-fn append_body(body: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), String> {
-    if bytes.len() > limit.saturating_sub(body.len()) {
-        return Err(body_limit_error());
+    fn finish(&mut self) -> io::Result<()> {
+        self.finished.then_some(()).ok_or_else(incomplete_entity)
     }
-    body.extend_from_slice(bytes);
-    Ok(())
 }
 
 fn body_limit_error() -> String {
@@ -601,6 +737,29 @@ mod tests {
 
     fn encoding_headers(encoding: &str) -> Vec<(String, String)> {
         vec![(String::from("content-encoding"), encoding.to_owned())]
+    }
+
+    /// Decode in one piece and byte by byte; both must agree.
+    fn decode_entity(
+        headers: &[(String, String)],
+        body: Vec<u8>,
+        limit: usize,
+    ) -> Result<Vec<u8>, String> {
+        let decode = |step: usize| {
+            let Some(mut decoder) = EntityDecoder::new(headers, limit)? else {
+                return Ok(body.clone());
+            };
+            let mut decoded = Vec::new();
+            for input in body.chunks(step) {
+                decoded.append(&mut decoder.decode(input)?);
+            }
+            decoded.append(&mut decoder.finish()?);
+            Ok(decoded)
+        };
+        let whole = decode(body.len().max(1));
+        let split: Result<_, String> = decode(1);
+        assert_eq!(whole.as_ref().ok(), split.as_ref().ok());
+        whole
     }
 
     fn get(url: impl Into<String>) -> Request {
@@ -740,46 +899,6 @@ mod tests {
         runtime.block_on(async {
             for task in tasks {
                 assert_ne!(task.await.unwrap(), thread::current().id());
-            }
-        });
-    }
-
-    #[test]
-    fn entity_decoders_run_in_parallel_off_the_http_executor() {
-        let runtime = network_runtime().unwrap();
-        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let (arrived_sender, arrived) = mpsc::channel();
-        let tasks: Vec<_> = (0..2)
-            .map(|index| {
-                let gate = Arc::clone(&gate);
-                let arrived_sender = arrived_sender.clone();
-                let expected = vec![b'a' + index; 256 * 1024];
-                let encoded = gzip(&expected);
-                runtime.spawn(async move {
-                    let http_thread = thread::current().id();
-                    tokio::task::spawn_blocking(move || {
-                        let decoder_thread = thread::current().id();
-                        arrived_sender.send(decoder_thread).unwrap();
-                        wait_for_release(&gate);
-                        assert_ne!(http_thread, decoder_thread);
-                        assert_eq!(
-                            decode_entity(&encoding_headers("gzip"), encoded, MAX_BODY_BYTES)
-                                .unwrap(),
-                            expected
-                        );
-                    })
-                    .await
-                    .unwrap();
-                })
-            })
-            .collect();
-        let first = arrived.recv_timeout(Duration::from_secs(5));
-        let second = arrived.recv_timeout(Duration::from_secs(5));
-        release_tasks(&gate);
-        assert_ne!(first.unwrap(), second.unwrap());
-        runtime.block_on(async {
-            for task in tasks {
-                task.await.unwrap();
             }
         });
     }
@@ -1440,6 +1559,125 @@ mod tests {
     }
 
     #[test]
+    fn encoded_bytes_are_delivered_while_the_server_is_still_sending() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/stream", listener.local_addr().unwrap());
+        let (delivered, wait_for_delivery) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_request(&mut stream);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(b"first").unwrap();
+            encoder.flush().unwrap();
+            stream.write_all(encoder.get_ref()).unwrap();
+            let sent = encoder.get_ref().len();
+            wait_for_delivery
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the first part is decoded before the rest arrives");
+            encoder.write_all(b" second").unwrap();
+            stream
+                .write_all(&encoder.finish().unwrap()[sent..])
+                .unwrap();
+        });
+        let (mut service, wakes) = service();
+        service.submit(1, get(url));
+        assert!(matches!(
+            next_event(&mut service, &wakes).result,
+            Ok(NetworkEvent::Response(_))
+        ));
+        let mut body = Vec::new();
+        while body != b"first" {
+            let Ok(NetworkEvent::Data(bytes)) = next_event(&mut service, &wakes).result else {
+                panic!("data before the end")
+            };
+            body.extend_from_slice(&bytes);
+        }
+        delivered.send(()).unwrap();
+        loop {
+            match next_event(&mut service, &wakes).result.unwrap() {
+                NetworkEvent::Data(bytes) => body.extend_from_slice(&bytes),
+                NetworkEvent::Finished => break,
+                NetworkEvent::Response(_) => panic!("one response"),
+            }
+        }
+        assert_eq!(body, b"first second");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn compression_is_offered_unless_the_request_chose_an_encoding_or_a_range() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/offer", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            (0..3)
+                .map(|_| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let (_, headers, _) = read_request(&mut stream);
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .unwrap();
+                    headers
+                        .into_iter()
+                        .filter(|header| header.to_ascii_lowercase().starts_with("accept-encoding:"))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        });
+        let (mut service, wakes) = service();
+        let headers = [
+            vec![],
+            vec![("Accept-Encoding", "identity")],
+            vec![("Range", "bytes=0-1")],
+        ];
+        for (id, headers) in headers.into_iter().enumerate() {
+            let mut request = get(url.clone());
+            request.headers = headers
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect();
+            service.submit(id as u64, request);
+            // An empty body needs no compressed stream.
+            let response = complete(&mut service, &wakes).result.unwrap();
+            assert!(response.body.is_empty());
+        }
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                vec![String::from("accept-encoding: gzip, deflate")],
+                vec![String::from("accept-encoding: identity")],
+                vec![],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_brotli_chunk_delivers_everything_it_encodes() {
+        // 100000 times "a" and a short tail, in one compressed chunk.
+        let body: [u8; 64] = [
+            129, 106, 54, 12, 0, 242, 230, 48, 85, 67, 211, 157, 7, 98, 234, 186, 149, 193, 96,
+            101, 225, 192, 6, 156, 16, 4, 28, 136, 196, 52, 128, 157, 45, 226, 62, 203, 47, 64, 27,
+            201, 249, 16, 83, 46, 181, 253, 152, 230, 209, 185, 192, 209, 130, 177, 187, 219, 68,
+            1, 155, 220, 247, 25, 77, 0,
+        ];
+        let mut decoder = EntityDecoder::new(&encoding_headers("br"), MAX_BODY_BYTES)
+            .unwrap()
+            .unwrap();
+        let (last, first) = body.split_last().unwrap();
+        let mut decoded = decoder.decode(first).unwrap();
+        assert!(decoded.len() >= 100_000, "held back: {}", decoded.len());
+        decoded.extend(decoder.decode(&[*last]).unwrap());
+        decoded.extend(decoder.finish().unwrap());
+        assert_eq!(decoded.len(), 100_046);
+        assert!(decoded.ends_with(b"<b>xyz</b>"));
+    }
+
+    #[test]
     fn malformed_compressed_entities_and_unsupported_encodings_are_errors() {
         let gzip_body = gzip(ENCODED_HTML.as_bytes());
         let mut wrong_crc = gzip_body.clone();
@@ -1462,10 +1700,21 @@ mod tests {
             ("br", BROTLI_HTML[..BROTLI_HTML.len() - 1].to_vec()),
             ("br", brotli_trailing),
             ("zstd", ENCODED_HTML.as_bytes().to_vec()),
-            ("gzip,,br", BROTLI_GZIP_HTML.to_vec()),
         ] {
             assert!(
                 decode_entity(&encoding_headers(encoding), body, MAX_BODY_BYTES).is_err(),
+                "{encoding}"
+            );
+        }
+        for encoding in ["gzip,,br", ", gzip, br ,"] {
+            assert_eq!(
+                decode_entity(
+                    &encoding_headers(encoding),
+                    BROTLI_GZIP_HTML.to_vec(),
+                    MAX_BODY_BYTES
+                )
+                .unwrap(),
+                ENCODED_HTML.as_bytes(),
                 "{encoding}"
             );
         }
@@ -1533,16 +1782,6 @@ mod tests {
         assert_eq!(response.status, 304);
         assert!(response.body.is_empty());
         server.join().unwrap();
-    }
-
-    #[test]
-    fn body_bound_rejects_chunks_without_partially_appending_them() {
-        let mut body = b"12".to_vec();
-        assert!(append_body(&mut body, b"345", 4).is_err());
-        assert_eq!(body, b"12");
-        append_body(&mut body, b"34", 4).unwrap();
-        assert_eq!(body, b"1234");
-        assert!(append_body(&mut body, b"5", 4).is_err());
     }
 
     #[test]

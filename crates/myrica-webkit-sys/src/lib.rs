@@ -348,6 +348,16 @@ unsafe extern "C" {
     pub fn scarlet_webview_focus(view: *mut ScarletWebView, focused: u32) -> c_int;
     pub fn scarlet_webview_tick(view: *mut ScarletWebView) -> c_int;
     pub fn scarlet_webview_needs_paint(view: *mut ScarletWebView, out: *mut u32) -> c_int;
+    pub fn scarlet_webview_set_wake_callback(
+        callback: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+        context: *mut std::ffi::c_void,
+    ) -> c_int;
+    pub fn scarlet_webview_pump(view: *mut ScarletWebView) -> c_int;
+    pub fn scarlet_webview_next_timer(view: *mut ScarletWebView, out_micros: *mut u64) -> c_int;
+    pub fn scarlet_webview_rendering_update_ready(
+        view: *mut ScarletWebView,
+        out: *mut u32,
+    ) -> c_int;
     pub fn scarlet_webview_pixels(view: *mut ScarletWebView, out_pixels: *mut Pixels) -> c_int;
     pub fn scarlet_webview_gpu_frame_state(view: *mut ScarletWebView, out: *mut u32) -> c_int;
     pub fn scarlet_webview_gpu_frame_capacity(view: *mut ScarletWebView, out: *mut u32) -> c_int;
@@ -380,6 +390,13 @@ unsafe extern "C" {
         scale: *mut f64,
     ) -> c_int;
     pub fn scarlet_webview_output_release(output: *mut CompositorOutput, generation: u64) -> c_int;
+    /// Runs on the compositor thread when a frame can be acquired. After a
+    /// replacement returns, no earlier callback is running.
+    pub fn scarlet_webview_output_set_ready_callback(
+        output: *mut CompositorOutput,
+        callback: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+        context: *mut std::ffi::c_void,
+    ) -> c_int;
     pub fn scarlet_webview_set_output_epoch(view: *mut ScarletWebView, epoch: u64) -> c_int;
     pub fn scarlet_webview_commit(view: *mut ScarletWebView) -> c_int;
     /// Stable allocation identity, queried only while this frame lease is live.
