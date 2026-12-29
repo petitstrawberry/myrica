@@ -64,9 +64,9 @@ impl MyricaApp {
     ) -> std::result::Result<Self, String> {
         let webview_size = webview_size_for_window(WINDOW_WIDTH, WINDOW_HEIGHT);
         let viewport = viewport_for_size(webview_size);
-        // The application loop calls on_idle at least every 16 ms. Keep UI
-        // state and its subscribers on that thread; a worker notification
-        // must not rebuild the entire window before its result is consumed.
+        // Page state is taken over in on_window_sync. Keep UI state and its
+        // subscribers on that thread; a worker notification must not rebuild
+        // the entire window before its result is consumed.
         let backend = if kind == BackendKind::default() {
             BrowserWorker::new(initial_location, viewport)
         } else {
@@ -364,13 +364,9 @@ impl Application for MyricaApp {
         }
     }
 
-    fn on_idle(&mut self) {
-        self.settings.widevine.borrow_mut().poll();
-        self.synchronize_backend_state();
-    }
-
     fn on_waker_changed(&mut self, waker: scarlet_ui::ApplicationWaker) {
-        // Show completed page frames at once, not on the next idle tick.
+        // This also ends the short waits between two cycles, so a completed
+        // page frame is shown at once.
         self.backend
             .borrow_mut()
             .set_ui_wake(Arc::new(move || waker.wake()));
@@ -388,6 +384,7 @@ impl Application for MyricaApp {
         context: &scarlet_ui::WindowContext,
         window: &mut dyn scarlet_ui::platform::PlatformWindow,
     ) {
+        self.settings.widevine.borrow_mut().poll();
         if context.scene_key.as_str() == crate::settings::SCENE_KEY {
             if self.settings.take_focus_request() {
                 if let Err(error) = window.focus() {
@@ -396,6 +393,7 @@ impl Application for MyricaApp {
             }
             return;
         }
+        self.synchronize_backend_state();
         let request = self.backend.borrow().snapshot().fullscreen;
         if request.request_id == self.last_fullscreen_request.get() {
             return;
@@ -813,7 +811,7 @@ mod tests {
                 "page did not become ready: {:?}",
                 app.snapshot.get()
             );
-            app.on_idle();
+            app.synchronize_backend_state();
             thread::sleep(Duration::from_millis(2));
         }
         let mut pipeline = RenderingPipeline::new();
@@ -862,7 +860,7 @@ mod tests {
                 "page editor did not receive keyboard events: {:?}",
                 app.snapshot.get()
             );
-            app.on_idle();
+            app.synchronize_backend_state();
             thread::sleep(Duration::from_millis(2));
         }
         assert!(pipeline.handle_event(&Event::Keyboard(KeyEvent::Pressed {
@@ -881,7 +879,7 @@ mod tests {
                 "Ctrl+R did not reload over HTTP: {:?}",
                 app.snapshot.get()
             );
-            app.on_idle();
+            app.synchronize_backend_state();
             thread::sleep(Duration::from_millis(2));
         }
         // Keep R physically held while focusing the fresh real page editor.
@@ -905,7 +903,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.snapshot.get().text_input.is_none() {
             assert!(Instant::now() < deadline, "fresh editor did not gain focus");
-            app.on_idle();
+            app.synchronize_backend_state();
             thread::sleep(Duration::from_millis(2));
         }
         assert!(pipeline.handle_event(&Event::Keyboard(KeyEvent::Char { c: 'r' })));
@@ -915,7 +913,7 @@ mod tests {
         }));
         let deadline = Instant::now() + Duration::from_millis(50);
         while Instant::now() < deadline {
-            app.on_idle();
+            app.synchronize_backend_state();
             thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(app.snapshot.get().text_input.unwrap().surrounding_text, "");
@@ -947,7 +945,7 @@ mod tests {
                 "native-shaped Ctrl+R did not reload: {:?}",
                 app.snapshot.get()
             );
-            app.on_idle();
+            app.synchronize_backend_state();
             thread::sleep(Duration::from_millis(2));
         }
         let origin = url.trim_end_matches("/input");
@@ -961,7 +959,7 @@ mod tests {
                 Instant::now() < deadline,
                 "second page did not become ready"
             );
-            app.on_idle();
+            app.synchronize_backend_state();
             thread::sleep(Duration::from_millis(2));
         }
         // A focused address field consumes Char and arrow events itself.
@@ -1016,7 +1014,7 @@ mod tests {
                 Instant::now() < deadline,
                 "address-focused Ctrl+R did not reload"
             );
-            app.on_idle();
+            app.synchronize_backend_state();
             thread::sleep(Duration::from_millis(2));
         }
         for (keycode, expected) in [(KeyCode::Left, "ready-6"), (KeyCode::Right, "ready-7")] {
@@ -1040,7 +1038,7 @@ mod tests {
                     "Alt history navigation did not load {expected}: {:?}",
                     app.snapshot.get()
                 );
-                app.on_idle();
+                app.synchronize_backend_state();
                 thread::sleep(Duration::from_millis(2));
             }
         }
@@ -1055,7 +1053,7 @@ mod tests {
 
     #[cfg(feature = "javascript")]
     #[test]
-    fn idle_pump_applies_navigation_link_timer_and_resize_frames() {
+    fn synchronization_applies_navigation_link_timer_and_resize_frames() {
         use crate::backend::LoadState;
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -1124,7 +1122,7 @@ mod tests {
             let previous = app.canvas_frame.get();
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                app.on_idle();
+                app.synchronize_backend_state();
                 let snapshot = app.snapshot.get();
                 if snapshot.url == format!("{base}{path}")
                     && snapshot.title == title
@@ -1189,7 +1187,7 @@ mod tests {
         assert_ne!(resized_size, first_size);
         let deadline = Instant::now() + Duration::from_secs(2);
         while Arc::ptr_eq(&previous, &app.canvas_frame.get()) {
-            app.on_idle();
+            app.synchronize_backend_state();
             assert!(Instant::now() < deadline, "resize never reached the canvas");
             thread::sleep(Duration::from_millis(2));
         }

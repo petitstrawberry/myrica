@@ -267,8 +267,9 @@ pub trait BrowserFrameSource: Send {
         None
     }
     fn poll(&mut self) -> Result<Option<PresentedFrame>, BackendError>;
-    /// Report each frame that `poll` can return, from any thread. A source that
-    /// cannot is only noticed by the UI's next idle tick.
+    /// Report each frame that `poll` can return, from any thread. The UI sleeps
+    /// otherwise, so it sees the frame of a source that cannot do this only once
+    /// something else wakes it.
     fn set_ready_callback(&mut self, _ready: WakeCallback) {}
 }
 
