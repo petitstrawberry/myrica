@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,9 +14,8 @@ use super::{
 };
 
 const FRAME_INTERVAL: Duration = Duration::from_micros(16_667);
-// Before the worker split, Application::on_idle drove tick every UI cycle.
-// Preserve that contract: a backend wake is an early-poll hint, not a promise
-// that every pending operation will notify us before it can make progress.
+// A backend wake is an early-poll hint, not a promise that every pending
+// operation will notify us before it can make progress.
 const ENGINE_POLL_INTERVAL: Duration = FRAME_INTERVAL;
 // Fence collection has no JS/layout work and must not consume a frame deadline.
 const GPU_COMPLETION_POLL_INTERVAL: Duration = Duration::from_millis(1);
@@ -93,6 +93,22 @@ struct Shared {
     input_sink: Mutex<Option<Arc<dyn BrowserInputSink>>>,
     /// Asks the UI to poll. Never called with the mailbox locked.
     ui_wake: Mutex<Option<WakeCallback>>,
+    /// The engine is gone, also if it panicked.
+    stopped: AtomicBool,
+}
+
+/// Tells the UI that the engine stopped, which nothing else would announce.
+struct StopNotice(Arc<Shared>);
+
+impl Drop for StopNotice {
+    fn drop(&mut self) {
+        self.0.stopped.store(true, Ordering::Release);
+        // This may run while the engine unwinds and must not panic again.
+        let wake = self.0.ui_wake.lock().ok().and_then(|wake| wake.clone());
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
 }
 
 /// UI-side proxy. No document, JS runtime, or layout code runs in these methods.
@@ -182,6 +198,7 @@ impl BrowserWorker {
             frame_source: Mutex::new(None),
             input_sink: Mutex::new(None),
             ui_wake: Mutex::new(None),
+            stopped: AtomicBool::new(false),
         });
         let worker_shared = Arc::clone(&shared);
         let failure_snapshot = snapshot.clone();
@@ -189,6 +206,7 @@ impl BrowserWorker {
             .name(String::from("myrica-engine"))
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
+                let _stopped = StopNotice(Arc::clone(&worker_shared));
                 // Construct even non-Send engine state on its owning thread.
                 let weak = Arc::downgrade(&worker_shared);
                 let wake_engine: WakeCallback = Arc::new(move || {
@@ -265,12 +283,12 @@ impl BrowserWorker {
         }
     }
 
+    fn stopped(&self) -> bool {
+        self.worker.is_none() || self.shared.stopped.load(Ordering::Acquire)
+    }
+
     fn send_navigation(&mut self, command: Command) -> Result<(), BackendError> {
-        if self
-            .worker
-            .as_ref()
-            .is_none_or(|worker| worker.is_finished())
-        {
+        if self.stopped() {
             let error = BackendError::new("browser worker stopped");
             self.snapshot.load_state = LoadState::Failed(error.to_string());
             return Err(error);
@@ -305,11 +323,7 @@ impl BrowserWorker {
     }
 
     pub fn handle_input(&self, input: BrowserInput) -> bool {
-        if self
-            .worker
-            .as_ref()
-            .is_none_or(|worker| worker.is_finished())
-        {
+        if self.stopped() {
             return false;
         }
         let mut mailbox = self.shared.mailbox.lock().unwrap();
@@ -376,12 +390,7 @@ impl BrowserWorker {
                 Err(error) => self.snapshot.load_state = LoadState::Failed(error.to_string()),
             }
         }
-        if self
-            .worker
-            .as_ref()
-            .is_none_or(|worker| worker.is_finished())
-            && !matches!(self.snapshot.load_state, LoadState::Failed(_))
-        {
+        if self.stopped() && !matches!(self.snapshot.load_state, LoadState::Failed(_)) {
             self.snapshot.load_state = LoadState::Failed(String::from("browser worker stopped"));
         }
         frame
@@ -934,6 +943,29 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_engine_asks_the_ui_to_poll() {
+        let (release, released) = mpsc::channel();
+        let mut worker = BrowserWorker::with_factory("first", VIEWPORT, move |_| {
+            released.recv().unwrap();
+            panic!("engine failure under test")
+        })
+        .unwrap();
+        let (send, woken) = mpsc::channel();
+        worker.set_ui_wake(Arc::new(move || {
+            let _ = send.send(());
+        }));
+        release.send(()).unwrap();
+        woken
+            .recv_timeout(Duration::from_secs(2))
+            .expect("a panic of the engine wakes the UI");
+        assert!(worker.poll().is_none());
+        assert_eq!(
+            worker.snapshot().load_state,
+            LoadState::Failed(String::from("browser worker stopped"))
+        );
+    }
+
+    #[test]
     fn independent_compositor_keeps_presenting_while_engine_tick_is_blocked() {
         let (mut worker, entered, release, dropped) = gated_worker(Stage::Tick);
         entered.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1221,6 +1253,7 @@ mod tests {
             frame_source: Mutex::new(None),
             input_sink: Mutex::new(None),
             ui_wake: Mutex::new(None),
+            stopped: AtomicBool::new(false),
         });
         let worker_shared = Arc::clone(&shared);
         let worker = thread::spawn(move || {
@@ -1417,6 +1450,7 @@ mod tests {
             frame_source: Mutex::new(None),
             input_sink: Mutex::new(None),
             ui_wake: Mutex::new(None),
+            stopped: AtomicBool::new(false),
         });
         let worker_shared = Arc::clone(&shared);
         let worker = thread::spawn(move || {

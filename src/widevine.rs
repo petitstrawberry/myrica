@@ -27,6 +27,9 @@ impl Setup {
         match std::thread::Builder::new()
             .name("myrica-widevine-setup".into())
             .spawn(move || {
+                // Dropped after `tx`, so `poll` also sees a check that panicked.
+                let _wake = WakeOnDrop;
+                let tx = tx;
                 let _ = tx.send(check());
             }) {
             Ok(_) => {
@@ -57,6 +60,14 @@ impl Setup {
         };
         eprintln!("[myrica:widevine] {text}");
         self.status.set(text);
+    }
+}
+
+struct WakeOnDrop;
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        scarlet_ui::wake_application();
     }
 }
 
